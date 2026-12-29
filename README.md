@@ -8,9 +8,14 @@ Rejected, with the reason and the next step. A person reviews everything that is
     pip install -r requirements.txt
     streamlit run app.py
 
-Tests: `python -m unittest tests.test_rules tests.test_app`
+Tests: `python -m unittest tests.test_rules tests.test_intake tests.test_app`
 
-Files: `app.py` screens, `rules.py` checks and messages, `store.py` SQLite storage, `samples.py` demo data.
+Files: `app.py` screens, `intake.py` text reading, `rules.py` checks and messages, `store.py` SQLite storage, `samples.py` demo data.
+
+## Intake
+
+Paste a vendor's message and fixed rules fill the form: labelled lines, plus PAN, GSTIN, IFSC and email by shape.
+Unclear or conflicting values are left empty, and a person checks the fields before anything runs.
 
 ## Why fixed rules and no AI model
 

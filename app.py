@@ -4,8 +4,10 @@ import time
 from datetime import datetime
 from urllib.parse import quote
 
+import pandas as pd
 import streamlit as st
 
+import intake
 import rules
 import samples
 import store
@@ -19,13 +21,14 @@ LABELS = {"business": "Business name", "type": "Business type", "service": "Serv
           "email": "Contact email", "pan": "PAN", "gstin": "GSTIN", "fssai": "FSSAI licence",
           "holder": "Account holder", "account": "Account number", "ifsc": "IFSC"}
 
-st.set_page_config(page_title="Vendor onboarding", layout="wide")
+st.set_page_config(page_title="Vendor onboarding", layout="wide", initial_sidebar_state="auto")
 CSS = """<style>
-.block-container{max-width:1150px;padding-top:1rem}
+.block-container{max-width:1150px;padding-top:1.5rem}
+[class*="st-key-panel"]{background:#fff;border-radius:8px}
 hr{margin:.2rem 0 !important}
-.stage{display:grid;grid-template-columns:2fr 4fr 5fr;gap:1rem;padding:.35rem 0;
-  border-bottom:1px solid #d9dce0;font-size:.875rem;line-height:1.35}
-.stage b{display:block}.head{font-weight:600;color:#5f6670}
+.stage{display:grid;grid-template-columns:2fr 4fr 5fr;gap:1rem;padding:.4rem .8rem;background:#fff;
+  border-bottom:1px solid #e3e6ea;font-size:.875rem;line-height:1.35}
+.stage b{display:block}.head{font-weight:600;color:#5f6670;background:#eceef2}
 .pass{color:#1a6b3c}.fail{color:#8a4b00}.reject{color:#b42318}.skip{color:#5f6670}
 @media(max-width:640px){.stage{grid-template-columns:1fr;gap:.15rem}.head{display:none}}
 </style>"""
@@ -119,9 +122,28 @@ def message_block(message):
 
 # ---------- form ----------
 
+def blank_intake():
+    st.session_state.form = None
+    st.session_state.pop("read", None)
+
+
 def load_sample():
-    st.session_state.form = dict(samples.DEMOS[st.session_state.sample])
-    st.session_state.sample_name = st.session_state.sample
+    name = st.session_state.sample
+    st.session_state.sample_name = name
+    st.session_state.paste = "" if name == samples.BLANK else intake.as_text(samples.DEMOS[name])
+    blank_intake()
+
+
+def read_details():
+    vendor, read, notes = intake.parse(st.session_state.paste)
+    st.session_state.form = vendor
+    st.session_state.read = (read, notes)
+    st.session_state.version += 1
+
+
+def type_by_hand():
+    st.session_state.form = samples.vendor()
+    st.session_state.pop("read", None)
     st.session_state.version += 1
 
 
@@ -133,24 +155,26 @@ def vendor_form(values, prefix, button):
          "service": b.selectbox("Service", rules.SERVICES, rules.SERVICES.index(values["service"]),
                                 key=key("service"))}
     with st.form(key("form"), enter_to_submit=False):
-        a, b = st.columns(2)
-
         def field(column, name, label=None, hint=""):
             v[name] = column.text_input(label or LABELS[name], values[name], key=key(name), placeholder=hint)
 
+        a, b = st.columns(2)
         field(a, "business")
         field(b, "email", hint="name@example.com")
-        if v["type"] == rules.INDIVIDUAL:
-            field(a, "owner", "Owner's name as on PAN")
-        field(b if v["type"] == rules.INDIVIDUAL else a, "pan", hint="ABCDE1234F")
-        a, b, c = st.columns(3)
-        field(a, "gstin", "GSTIN (leave empty if not registered)")
-        if v["service"] == rules.FOOD:
-            field(b, "fssai", hint="14 digits")
-        a, b, c = st.columns(3)
+        a, b = st.columns(2)
+        field(a, "pan", hint="ABCDE1234F")
+        field(b, "gstin", "GSTIN (empty if not registered)")
+        a, b = st.columns(2)
         field(a, "holder")
-        field(b, "account", hint="9 to 18 digits")
-        field(c, "ifsc", hint="ABCD0123456")
+        if v["type"] == rules.INDIVIDUAL:
+            field(b, "owner", "Owner's name as on PAN")
+        elif v["service"] == rules.FOOD:
+            field(b, "fssai", hint="14 digits")
+        a, b = st.columns(2)
+        field(a, "account", hint="9 to 18 digits")
+        field(b, "ifsc", hint="ABCD0123456")
+        if v["service"] == rules.FOOD and v["type"] == rules.INDIVIDUAL:
+            field(st, "fssai", hint="14 digits")
         sent = st.form_submit_button(button, type="primary")
     v.setdefault("owner", "")
     v.setdefault("fssai", "")
@@ -158,21 +182,48 @@ def vendor_form(values, prefix, button):
 
 
 def new_view():
-    st.session_state.setdefault("version", 0)
-    st.session_state.setdefault("sample_name", samples.BLANK)
-    st.session_state.setdefault("form", dict(samples.DEMOS[samples.BLANK]))
-    names = list(samples.DEMOS)
-    st.selectbox("Demo case", names, names.index(st.session_state.sample_name), key="sample",
-                 on_change=load_sample)
-    v = vendor_form(st.session_state.form, f"new{st.session_state.version}", "Run checks")
+    state = st.session_state
+    state.setdefault("version", 0)
+    state.setdefault("sample_name", samples.BLANK)
+    state.setdefault("form", None)
+    # Widget values are dropped when a page is left, so keep a copy of the pasted text.
+    state.setdefault("paste", state.get("paste_copy", ""))
+    st.subheader("New vendor")
+    st.caption("Paste the vendor's details, check what was read, then run the checks.")
+    left, right = st.columns([2, 3], gap="large")
+    with left, st.container(border=True, key="panel-paste"):
+        names = list(samples.DEMOS)
+        st.selectbox("Load an example", names, names.index(state.sample_name), key="sample", on_change=load_sample)
+        st.text_area("Vendor details", key="paste", height=320,
+                     placeholder="Paste the vendor's email or message here. For example:\n\n"
+                                 "Business name: ...\nPAN: ...\nAccount number: ...\nIFSC: ...")
+        st.button("Read details", type="primary", on_click=read_details, width="stretch")
+        st.button("Or type the details by hand", on_click=type_by_hand, type="tertiary")
+        st.caption("Fixed rules read labelled lines, and recognise PAN, GSTIN, IFSC and email. No AI is used.")
+    state.paste_copy = state.paste
+    v = None
+    with right, st.container(border=True, key="panel-form"):
+        if state.form is None:
+            st.markdown("**Vendor record**")
+            st.markdown("The fields appear here after the details are read.")
+        else:
+            read, notes = state.get("read", ([], []))
+            if "read" in state:
+                if read:
+                    st.success(f"Read {len(read)} fields. Check them before running.")
+                else:
+                    st.warning("No details could be read. Use one 'Label: value' per line, or fill the fields in.")
+                for note in notes:
+                    st.caption(note)
+            v = vendor_form(state.form, f"new{state.version}", "Run checks")
     if not v:
         return
-    st.session_state.form = v
-    pick = st.session_state.sample_name
+    state.form = v
+    pick = state.sample_name
     untouched = pick != samples.BLANK and rules.clean(v) == rules.clean(samples.DEMOS[pick])
     cid, cleared = store.submit(v, demo=pick if untouched else None)
-    st.session_state.animate = cid
-    st.session_state.notice = "The earlier run of this demo case was cleared first." if cleared else ""
+    state.animate = cid
+    state.notice = "The earlier run of this demo case was cleared first." if cleared else ""
     go("run", cid)
     st.rerun()
 
@@ -208,41 +259,71 @@ def run_view(case):
 
 # ---------- cases ----------
 
-def case_rows(cases, prefix):
-    for c in cases:
-        a, b, d, e = st.columns([2, 5, 2, 1], vertical_alignment="center")
-        a.markdown(f"{c['id']}  \n{word(c['status'])}")
-        sample = " · Sample data" if c["seeded"] else ""
-        b.markdown(f"**{esc(c['vendor']['business'] or 'No business name')}**  \n"
-                   f"{c['vendor']['service']} · account {esc(mask(c['vendor']['account']))}{sample}")
-        d.markdown(when(c["created"]))
-        e.button("Open", key=f"{prefix}-{c['id']}", on_click=go, args=("case", c["id"]))
-        st.divider()
+TEXT_COLOUR = {"Approved": "#1a6b3c", "Pending": "#8a4b00", "Rejected": "#b42318"}
+
+
+def issues(case):
+    return ", ".join(r["check"] for r in case["results"] if r["status"] in ("fail", "reject")) or "None"
+
+
+def case_table(cases, key):
+    """A table of cases. Clicking the box at the start of a row opens that case."""
+    table = pd.DataFrame([{
+        "Case": c["id"], "Business": c["vendor"]["business"] or "No business name", "Status": c["status"],
+        "Issues": issues(c), "Service": c["vendor"]["service"], "PAN": c["vendor"]["pan"],
+        "Account": mask(c["vendor"]["account"]), "Email": c["vendor"]["email"], "Type": c["vendor"]["type"],
+        "Submitted": when(c["created"]), "Source": "Sample data" if c["seeded"] else "Submitted here",
+    } for c in cases])
+    styled = table.style.map(lambda s: f"color:{TEXT_COLOUR[s]};font-weight:600", subset=["Status"])
+    # The version in the key forgets the selection, so returning to this page does not reopen the case.
+    picked = st.dataframe(styled, hide_index=True, width="stretch", on_select="rerun",
+                          selection_mode="single-row", key=f"{key}-{st.session_state.get('table', 0)}")
+    rows = picked.selection.rows
+    if rows:
+        st.session_state.table = st.session_state.get("table", 0) + 1
+        go("case", cases[rows[0]]["id"])
+        st.rerun()
 
 
 def cases_view():
     cases = store.cases()
     count = {s: sum(c["status"] == s for c in cases) for s in COLOUR}
-    st.markdown(f"{len(cases)} cases: {count['Approved']} approved, {count['Pending']} pending, "
-                f"{count['Rejected']} rejected.")
-    st.subheader("Needs a person")
+    st.subheader("Dashboard")
+    for column, (label, value) in zip(st.columns(4), [("Total cases", len(cases)), *count.items()]):
+        column.container(border=True, key=f"panel-{label}").metric(label, value)
+
     waiting = [c for c in cases if c["status"] == "Pending"]  # already oldest first
-    if waiting:
-        case_rows(waiting, "wait")
-    else:
-        st.markdown("Nothing is waiting.")
-    st.subheader("All cases")
+    left, right = st.columns([3, 2], gap="large")
+    with left, st.container(border=True, key="panel-waiting"):
+        st.markdown("**Needs a person** (oldest first)")
+        if not waiting:
+            st.markdown("Nothing is waiting.")
+        for c in waiting[:5]:
+            a, b = st.columns([5, 1], vertical_alignment="center")
+            a.markdown(f"{esc(c['vendor']['business'] or 'No business name')}  \n"
+                       f"{c['id']} · {esc(issues(c))}")
+            b.button("Open", key=f"wait-{c['id']}", on_click=go, args=("case", c["id"]))
+        if len(waiting) > 5:
+            st.caption(f"{len(waiting) - 5} more are in the table below (filter by Pending).")
+    with right, st.container(border=True, key="panel-stuck"):
+        st.markdown("**Where vendors get stuck**")
+        for name in rules.CHECK_NAMES:
+            n = sum(any(r["check"] == name and r["status"] in ("fail", "reject") for r in c["results"])
+                    for c in cases)
+            st.progress(n / len(cases) if cases else 0.0, f"{name}: {n}")
+
+    st.markdown("**All cases**")
     a, b, c = st.columns(3)
     status = a.selectbox("Status", ["Any", *COLOUR])
     service = b.selectbox("Service", ["Any", *rules.SERVICES])
-    search = c.text_input("Search by name or case ID").casefold()
+    search = c.text_input("Search by name, PAN or case ID").casefold()
     shown = [x for x in reversed(cases) if status in ("Any", x["status"])
              and service in ("Any", x["vendor"]["service"])
-             and search in f"{x['id']} {x['vendor']['business']}".casefold()]
-    case_rows(shown[:50], "all")
-    if len(shown) > 50:
-        st.caption(f"Showing the newest 50 of {len(shown)}. Use the filters to narrow down.")
-    if not shown:
+             and search in f"{x['id']} {x['vendor']['business']} {x['vendor']['pan']}".casefold()]
+    if shown:
+        st.caption("Tick the box at the start of a row to open the case.")
+        case_table(shown, "all")
+    else:
         st.markdown("No cases match.")
 
     if st.session_state.get("confirm_reset"):
@@ -322,7 +403,7 @@ def timeline(case):
 
 
 def case_view(case):
-    st.button("Back to cases", on_click=go, args=("cases",))
+    st.button("Back to dashboard", on_click=go, args=("cases",))
     st.subheader(esc(case["vendor"]["business"] or "No business name"))
     st.caption(f"Case {case['id']} · opened {when(case['created'])}"
                + (" · Sample data" if case["seeded"] else ""))
@@ -374,11 +455,14 @@ problem = store.init()
 if problem:
     st.warning(problem)
 view = st.query_params.get("view", "new")
-title, first, second = st.columns([6, 2, 1], vertical_alignment="bottom")
-title.markdown("#### Vendor onboarding")
-first.button("New submission", on_click=go, args=("new",), type="tertiary")
-second.button("Cases", on_click=go, args=("cases",), type="tertiary")
-st.divider()
+with st.sidebar:
+    st.markdown("### Vendor onboarding")
+    st.caption("PG chain accounts team")
+    st.button("New vendor", on_click=go, args=("new",), width="stretch",
+              type="primary" if view == "new" else "secondary")
+    st.button("Dashboard", on_click=go, args=("cases",), width="stretch",
+              type="primary" if view == "cases" else "secondary")
+    st.caption("Demo with made-up data. Nothing is checked with a bank or the tax department.")
 
 if view == "cases":
     cases_view()
@@ -386,7 +470,7 @@ elif view in ("run", "case", "resubmit"):
     case = store.get(st.query_params.get("id"))
     if not case:
         st.markdown("That case no longer exists. It may have been cleared by a reset or a demo rerun.")
-        st.button("Go to cases", on_click=go, args=("cases",))
+        st.button("Go to dashboard", on_click=go, args=("cases",))
     elif view == "run":
         run_view(case)
     elif view == "resubmit" and case["status"] == "Pending":
