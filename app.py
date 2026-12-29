@@ -1,162 +1,397 @@
-import html, json, time
-from collections import Counter
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-import pandas as pd
+import html
+import re
+import time
+from datetime import datetime
+from urllib.parse import quote
+
 import streamlit as st
-from rules import TYPES, SERVICES, CHECKS, clean, duplicates, decide, message
-from samples import EXISTING, SAMPLES
 
-DB = Path(__file__).with_name("runs.json")
-IST = timezone(timedelta(hours=5, minutes=30))
-ICON = {"pass": "✅", "fail": "⚠️", "reject": "⛔", "skip": "➖"}
-DOT = {"Approved": "🟢", "Pending": "🟡", "Rejected": "🔴"}
-WHAT = {"Completeness": "Is anything required missing?",
-        "Format": "Do PAN, GSTIN, IFSC and FSSAI look valid?",
-        "Consistency": "Does the GSTIN belong to this PAN?",
-        "Name match": "Is the bank account in the business's name?",
-        "Duplicates": "Is the PAN or account already in use?"}
-VERDICT = {"Approved": ("pass", "All checks cleared. This vendor can be paid."),
-           "Pending": ("fail", "On hold until the points below are fixed or reviewed."),
-           "Rejected": ("reject", "Blocked. The accounts team should investigate.")}
+import rules
+import samples
+import store
 
+# A short wait between stages so a person can follow them. The checks themselves are instant.
+PAUSE_SECONDS = 0.4
+
+COLOUR = {"Approved": "green", "Pending": "orange", "Rejected": "red"}
+STAGE = {"pass": "Passed", "fail": "Needs attention", "reject": "Failed", "skip": "Not compared"}
+LABELS = {"business": "Business name", "type": "Business type", "service": "Service", "owner": "Owner's name",
+          "email": "Contact email", "pan": "PAN", "gstin": "GSTIN", "fssai": "FSSAI licence",
+          "holder": "Account holder", "account": "Account number", "ifsc": "IFSC"}
+
+st.set_page_config(page_title="Vendor onboarding", layout="wide")
 CSS = """<style>
-.block-container {padding-top: 3.5rem; max-width: 1200px;}
-.hero {background: linear-gradient(120deg,#4f46e5,#7c3aed 55%,#db2777); border-radius: 18px;
-       padding: 26px 30px; color: white; margin-bottom: 14px;}
-.hero h1 {color: white; font-size: 2rem; margin: 0; padding: 0;}
-.hero p {margin: 6px 0 0; opacity: .92;}
-.step, .kpi, .verdict {border: 1px solid rgba(128,128,128,.28); border-radius: 14px;
-       background: rgba(128,128,128,.07);}
-.step {padding: 11px 15px; margin-bottom: 9px; border-left: 6px solid rgba(128,128,128,.35);}
-.step b {font-size: 1rem;} .step div {font-size: .88rem; opacity: .8; margin-top: 2px;}
-.pass {border-left-color:#22c55e !important; background: rgba(34,197,94,.10) !important;}
-.fail {border-left-color:#f59e0b !important; background: rgba(245,158,11,.12) !important;}
-.reject {border-left-color:#ef4444 !important; background: rgba(239,68,68,.12) !important;}
-.running {border-left-color:#6366f1 !important; animation: pulse .8s infinite alternate;}
-.waiting {opacity: .5;}
-@keyframes pulse {from {background: rgba(99,102,241,.06);} to {background: rgba(99,102,241,.22);}}
-.verdict {padding: 18px 20px; border-left: 8px solid; margin: 6px 0 12px;}
-.verdict strong {font-size: 1.7rem; display: block;}
-.kpi {padding: 14px 18px; border-top: 5px solid #6366f1;}
-.kpi span {font-size: .85rem; opacity: .75;} .kpi strong {display: block; font-size: 2rem;}
+.block-container{max-width:1150px;padding-top:1rem}
+hr{margin:.2rem 0 !important}
+.stage{display:grid;grid-template-columns:2fr 4fr 5fr;gap:1rem;padding:.35rem 0;
+  border-bottom:1px solid #d9dce0;font-size:.875rem;line-height:1.35}
+.stage b{display:block}.head{font-weight:600;color:#5f6670}
+.pass{color:#1a6b3c}.fail{color:#8a4b00}.reject{color:#b42318}.skip{color:#5f6670}
+@media(max-width:640px){.stage{grid-template-columns:1fr;gap:.15rem}.head{display:none}}
 </style>"""
+st.html(CSS)
 
-def show(slot, name, state, detail, icon):
-    slot.markdown(f'<div class="step {state}"><b>{icon} {name}</b><div>{html.escape(detail)}</div></div>',
-                  unsafe_allow_html=True)
 
-def verdict(status):
-    cls, line = VERDICT[status]
-    st.markdown(f'<div class="verdict {cls}"><strong>{DOT[status]} {status}</strong>{line}</div>',
-                unsafe_allow_html=True)
+def esc(text):
+    """Vendor input is shown inside markdown, so switch off every markdown character in it."""
+    return re.sub(r"([!-/:-@\[-`{-~])", r"\\\1", str(text))
 
-def load():
-    return json.loads(DB.read_text()) if DB.exists() else []
 
-def mask(acc):
-    return "••••" + acc[-4:] if acc else ""
+def word(status):
+    return f":{COLOUR[status]}[{status}]"
 
-st.set_page_config(page_title="Vendor Onboarding", page_icon="🏠", layout="wide")
-st.markdown(CSS, unsafe_allow_html=True)
-st.markdown('<div class="hero"><h1>🏠 PG Vendor Onboarding</h1>'
-            '<p>Check a new supplier before you pay them: five checks, one clear decision, every reason shown. '
-            'Demo only, so use made-up data.</p></div>', unsafe_allow_html=True)
-new_tab, dash_tab = st.tabs(["📝 New submission", "📊 Dashboard"])
 
-with new_tab:
+def when(stamp):
+    return datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").strftime("%d %b %Y, %H:%M")
+
+
+def mask(account):
+    return "****" + account[-4:] if account else "none"
+
+
+def go(view, cid=None):
+    st.query_params.clear()
+    st.query_params["view"] = view
+    if cid:
+        st.query_params["id"] = cid
+
+
+def summary(case):
+    """Reason and next step for a case, in plain words."""
+    status, results = case["status"], case["results"]
+    review = next((e for e in reversed(case["timeline"]) if e["kind"] == "review"), None)
+    last_attempt = max(i for i, e in enumerate(case["timeline"]) if e["kind"] == "attempt")
+    if review and case["timeline"].index(review) > last_attempt:
+        verb = {"approve": "Approved", "reject": "Rejected", "ask": "More information requested"}[review["action"]]
+        following = ("A reviewer decides once the reply arrives." if status == "Pending"
+                     else "Send the draft message if you want the vendor to know.")
+        return f"{verb} by a reviewer: {review['reason']}", following
+    if status == "Approved":
+        return ("Required details, formats, tax IDs, account name and existing records all matched. "
+                "Nothing was confirmed with the tax department or a bank.",
+                "No review needed.")
+    worst = "reject" if status == "Rejected" else "fail"
+    reason = " ".join(f"{r['check']}: {r['found']}" for r in results if r["status"] == worst)
+    found = {m["rule"]: m for m in results[-1].get("matches", [])}
+    if status == "Rejected":
+        if "other-pan" in found:
+            return reason, "Do not pay this account. Check the linked case."
+        return reason, "Open the existing case. No new vendor is needed."
+    if "bank-change" in found:
+        return reason, (f"Confirm with the contact already on file ({found['bank-change']['email']}), "
+                        "not the one in this form. Then approve or reject.")
+    return reason, "A reviewer decides on the case page, or the vendor's corrections are resubmitted."
+
+
+def headline(case, slot=st):
+    reason, following = summary(case)
+    slot.markdown(f"#### {word(case['status'])}\n**Why:** {esc(reason)}  \n**Next:** {esc(following)}")
+
+
+def row_html(name, state, label, compared, found, extra=""):
+    cell = html.escape
+    return (f'<div class="stage {extra}"><div><b>{cell(name)}</b><span class="{state}">{cell(label)}</span></div>'
+            f"<div>{cell(compared)}</div><div>{cell(found)}</div></div>")
+
+
+def stage_header():
+    st.html('<div class="stage head"><div>Check</div><div>Compared</div><div>Found</div></div>')
+
+
+def stage_row(slot, name, result=None, note="Waiting"):
+    if result:
+        slot.html(row_html(name, result["status"], STAGE[result["status"]], result["compared"], result["found"]))
+    else:
+        slot.html(row_html(name, "skip", note, "", ""))
+
+
+def message_block(message):
+    st.markdown("**Message to vendor** (draft, not sent)")
+    st.code(rules.as_text(message), language=None, wrap_lines=True)
+    if re.fullmatch(r"[^@\s?&#]+@[^@\s?&#]+\.[^@\s?&#]+", message["to"]):
+        link = (f"mailto:{quote(message['to'], safe='@')}?subject={quote(message['subject'], safe='')}"
+                f"&body={quote(message['body'].replace(chr(10), chr(13) + chr(10)), safe='')}")
+        st.link_button("Open in your email app", link)
+        st.caption("This opens a filled-in email. Nothing is sent until you press Send there.")
+    else:
+        st.caption("No usable email address, so copy the text instead.")
+
+
+# ---------- form ----------
+
+def load_sample():
+    st.session_state.form = dict(samples.DEMOS[st.session_state.sample])
+    st.session_state.sample_name = st.session_state.sample
+    st.session_state.version += 1
+
+
+def vendor_form(values, prefix, button):
+    """Draws the form and returns the vendor when submitted, otherwise None."""
+    key = lambda name: f"{prefix}-{name}"
+    a, b = st.columns(2)
+    v = {"type": a.selectbox("Business type", rules.TYPES, rules.TYPES.index(values["type"]), key=key("type")),
+         "service": b.selectbox("Service", rules.SERVICES, rules.SERVICES.index(values["service"]),
+                                key=key("service"))}
+    with st.form(key("form"), enter_to_submit=False):
+        a, b = st.columns(2)
+
+        def field(column, name, label=None, hint=""):
+            v[name] = column.text_input(label or LABELS[name], values[name], key=key(name), placeholder=hint)
+
+        field(a, "business")
+        field(b, "email", hint="name@example.com")
+        if v["type"] == rules.INDIVIDUAL:
+            field(a, "owner", "Owner's name as on PAN")
+        field(b if v["type"] == rules.INDIVIDUAL else a, "pan", hint="ABCDE1234F")
+        a, b, c = st.columns(3)
+        field(a, "gstin", "GSTIN (leave empty if not registered)")
+        if v["service"] == rules.FOOD:
+            field(b, "fssai", hint="14 digits")
+        a, b, c = st.columns(3)
+        field(a, "holder")
+        field(b, "account", hint="9 to 18 digits")
+        field(c, "ifsc", hint="ABCD0123456")
+        sent = st.form_submit_button(button, type="primary")
+    v.setdefault("owner", "")
+    v.setdefault("fssai", "")
+    return v if sent else None
+
+
+def new_view():
+    st.session_state.setdefault("version", 0)
+    st.session_state.setdefault("sample_name", samples.BLANK)
+    st.session_state.setdefault("form", dict(samples.DEMOS[samples.BLANK]))
+    names = list(samples.DEMOS)
+    st.selectbox("Demo case", names, names.index(st.session_state.sample_name), key="sample",
+                 on_change=load_sample)
+    v = vendor_form(st.session_state.form, f"new{st.session_state.version}", "Run checks")
+    if not v:
+        return
+    st.session_state.form = v
+    pick = st.session_state.sample_name
+    untouched = pick != samples.BLANK and rules.clean(v) == rules.clean(samples.DEMOS[pick])
+    cid, cleared = store.submit(v, demo=pick if untouched else None)
+    st.session_state.animate = cid
+    st.session_state.notice = "The earlier run of this demo case was cleared first." if cleared else ""
+    go("run", cid)
+    st.rerun()
+
+
+def back_to_form():
+    st.session_state.version = st.session_state.get("version", 0) + 1
+    go("new")
+
+
+def run_view(case):
+    animate = st.session_state.pop("animate", None) == case["id"]
+    st.caption(f"Case {case['id']} · {esc(case['vendor']['business'] or 'No business name')}")
+    if animate and st.session_state.get("notice"):
+        st.caption(st.session_state.notice)
+    top = st.empty()
+    top.markdown("#### Running checks")
+    stage_header()
+    slots = [st.empty() for _ in rules.CHECK_NAMES]
+    if animate:
+        for slot, name in zip(slots, rules.CHECK_NAMES):
+            stage_row(slot, name)
+    for slot, name, result in zip(slots, rules.CHECK_NAMES, case["results"]):
+        if animate:
+            stage_row(slot, name, note="Checking")
+            time.sleep(PAUSE_SECONDS)
+        stage_row(slot, name, result)
+    headline(case, top)
+    a, b, _ = st.columns([1, 1, 4])
+    a.button("Open case", on_click=go, args=("case", case["id"]), type="primary")
+    b.button("Back to form", on_click=back_to_form)
+    message_block(case["message"])
+
+
+# ---------- cases ----------
+
+def case_rows(cases, prefix):
+    for c in cases:
+        a, b, d, e = st.columns([2, 5, 2, 1], vertical_alignment="center")
+        a.markdown(f"{c['id']}  \n{word(c['status'])}")
+        sample = " · Sample data" if c["seeded"] else ""
+        b.markdown(f"**{esc(c['vendor']['business'] or 'No business name')}**  \n"
+                   f"{c['vendor']['service']} · account {esc(mask(c['vendor']['account']))}{sample}")
+        d.markdown(when(c["created"]))
+        e.button("Open", key=f"{prefix}-{c['id']}", on_click=go, args=("case", c["id"]))
+        st.divider()
+
+
+def cases_view():
+    cases = store.cases()
+    count = {s: sum(c["status"] == s for c in cases) for s in COLOUR}
+    st.markdown(f"{len(cases)} cases: {count['Approved']} approved, {count['Pending']} pending, "
+                f"{count['Rejected']} rejected.")
+    st.subheader("Needs a person")
+    waiting = [c for c in cases if c["status"] == "Pending"]  # already oldest first
+    if waiting:
+        case_rows(waiting, "wait")
+    else:
+        st.markdown("Nothing is waiting.")
+    st.subheader("All cases")
+    a, b, c = st.columns(3)
+    status = a.selectbox("Status", ["Any", *COLOUR])
+    service = b.selectbox("Service", ["Any", *rules.SERVICES])
+    search = c.text_input("Search by name or case ID").casefold()
+    shown = [x for x in reversed(cases) if status in ("Any", x["status"])
+             and service in ("Any", x["vendor"]["service"])
+             and search in f"{x['id']} {x['vendor']['business']}".casefold()]
+    case_rows(shown[:50], "all")
+    if len(shown) > 50:
+        st.caption(f"Showing the newest 50 of {len(shown)}. Use the filters to narrow down.")
+    if not shown:
+        st.markdown("No cases match.")
+
+    if st.session_state.get("confirm_reset"):
+        st.warning("This deletes every case, note and document, then restores the sample data.")
+        a, b, _ = st.columns([1, 1, 4])
+        if a.button("Yes, reset"):
+            store.reset()
+            st.session_state.confirm_reset = False
+            st.rerun()
+        if b.button("Cancel"):
+            st.session_state.confirm_reset = False
+            st.rerun()
+    elif st.button("Reset demo data"):
+        st.session_state.confirm_reset = True
+        st.rerun()
+
+
+def review_form(case):
+    st.subheader("Review")
+    blockers = store.approval_blockers(case, store.cases())
+    if blockers:
+        st.markdown(esc("Approval is blocked: " + " ".join(blockers)))
+    actions = {"Ask the vendor again": "ask", "Reject": "reject"}
+    if not blockers:
+        actions = {"Approve": "approve", **actions}
+    with st.form(f"review-{case['id']}", enter_to_submit=False):
+        choice = st.radio("Decision", list(actions), horizontal=True, index=None)
+        reason = st.text_area("Reason (required). If you ask again, the vendor sees this text.")
+        if st.form_submit_button("Record decision", type="primary"):
+            if not choice:
+                st.error("Choose a decision.")
+                return
+            try:
+                store.review(case["id"], actions[choice], reason)
+            except ValueError as error:
+                st.error(esc(error))
+                return
+            st.rerun()
+    st.button("Resubmit with corrections", on_click=go, args=("resubmit", case["id"]))
+
+
+def document_block(case):
+    st.subheader("Proof document")
+    st.caption("One PDF, JPG or PNG up to 2 MB, for a reviewer to open. The app does not read it.")
+    saved = store.document(case["id"])
+    if saved:
+        st.download_button(f"Download {saved[0]}", saved[1], file_name=saved[0])
+    upload = st.file_uploader("Attach or replace", type=["pdf", "jpg", "jpeg", "png"],
+                              key=f"doc-{case['id']}")
+    if upload and st.button("Save document"):
+        try:
+            store.attach(case["id"], upload.name, upload.getvalue())
+        except ValueError as error:
+            st.error(str(error))
+        else:
+            st.rerun()
+
+
+def timeline(case):
+    st.subheader("Timeline")
+    attempt = 0
+    for event in case["timeline"]:
+        if event["kind"] == "attempt":
+            attempt += 1
+            v = event["vendor"]
+            st.markdown(f"**{when(event['time'])}** · Submission {attempt} checked: {word(event['status'])}")
+            with st.expander(f"What submission {attempt} contained and what was found"):
+                st.markdown(esc(f"Account {mask(v['account'])}, IFSC {v['ifsc']}, PAN {v['pan']}, "
+                                f"holder {v['holder']}"))
+                for r in event["results"]:
+                    st.markdown(f"**{r['check']}**: {STAGE[r['status']]}. {esc(r['found'])}")
+        elif event["kind"] == "review":
+            verb = {"approve": "Approved", "reject": "Rejected", "ask": "Asked again"}[event["action"]]
+            st.markdown(f"**{when(event['time'])}** · Reviewer: {verb}. {esc(event['reason'])}")
+        else:
+            st.markdown(f"**{when(event['time'])}** · Document attached: {esc(event['name'])}")
+
+
+def case_view(case):
+    st.button("Back to cases", on_click=go, args=("cases",))
+    st.subheader(esc(case["vendor"]["business"] or "No business name"))
+    st.caption(f"Case {case['id']} · opened {when(case['created'])}"
+               + (" · Sample data" if case["seeded"] else ""))
+    headline(case)
+    for match in case["results"][-1].get("matches", []):
+        st.button(f"Open linked case {match['case']}", key=f"link-{match['case']}-{match['rule']}",
+                  on_click=go, args=("case", match["case"]))
     left, right = st.columns([3, 2], gap="large")
     with left:
-        pick = st.selectbox("Load a test case (or start blank)", list(SAMPLES))
-        s = SAMPLES[pick]
-        with st.form("vendor"):
-            k = lambda name: f"{pick}-{name}"
-            def text(col, label, name, hint=""):
-                return col.text_input(label, s[name], key=k(name), placeholder=hint)
-            st.markdown("##### 🏢 Business")
-            a, b = st.columns(2)
-            v = {"business": text(a, "Business name", "business"),
-                 "email": text(b, "Contact email", "email", "name@example.com"),
-                 "type": a.selectbox("Business type", TYPES, TYPES.index(s["type"]), key=k("type")),
-                 "service": b.selectbox("Service", SERVICES, SERVICES.index(s["service"]), key=k("service")),
-                 "owner": text(st, "Owner's name as on PAN (individuals only)", "owner")}
-            st.markdown("##### 🧾 Tax and licence")
-            a, b = st.columns(2)
-            v["pan"] = text(a, "PAN", "pan", "ABCDE1234F")
-            v["gstin"] = text(b, "GSTIN (empty if not registered)", "gstin", "15 characters")
-            v["fssai"] = text(st, "FSSAI licence (food suppliers only)", "fssai", "14 digits")
-            st.markdown("##### 🏦 Bank")
-            v["holder"] = text(st, "Account holder name", "holder")
-            a, b = st.columns(2)
-            v["account"] = text(a, "Account number", "account", "9 to 18 digits")
-            v["ifsc"] = text(b, "IFSC code", "ifsc", "ABCD0123456")
-            go = st.form_submit_button("▶ Run checks", type="primary", width="stretch")
-
+        if case["status"] == "Pending":
+            review_form(case)
+        document_block(case)
+        message_block(case["message"])
     with right:
-        st.markdown("#### Live run")
-        bar = st.empty()
-        slots = [st.empty() for _ in CHECKS]
-        for slot, (name, _) in zip(slots, CHECKS):
-            show(slot, name, "waiting", WHAT[name], "⚪")
-        if go:
-            v = clean(v)
-            runs = load()
-            approved = EXISTING + [r["vendor"] for r in runs if r["status"] == "Approved"]
-            results = []
-            for i, (slot, (name, check)) in enumerate(zip(slots, CHECKS)):
-                bar.progress(i / len(CHECKS), f"Step {i + 1} of {len(CHECKS)}: {name}")
-                show(slot, name, "running", WHAT[name], "⏳")
-                time.sleep(0.8)  # short pause so each stage can be seen
-                r = check(v, approved) if check is duplicates else check(v)
-                show(slot, name, r["status"], r["detail"], ICON[r["status"]])
-                results.append(r)
-            bar.progress(1.0, "All checks complete")
-            status = decide(results)
-            msg = message(v, status, results)
-            verdict(status)
-            with st.expander("✉️ Message to vendor", expanded=status != "Approved"):
-                st.code(msg, language=None, wrap_lines=True)
-            runs.append({"time": datetime.now(IST).strftime("%d %b %Y, %H:%M:%S"), "status": status,
-                         "vendor": v, "results": results, "message": msg})
-            DB.write_text(json.dumps(runs, indent=1))
-        else:
-            bar.caption("Fill in the form and press Run checks.")
+        st.subheader("Submitted details")  # the only place besides the form that shows a full account number
+        for name, label in LABELS.items():
+            if case["vendor"].get(name):
+                st.markdown(f"{label}: **{esc(case['vendor'][name])}**")
+    st.subheader("Checks")
+    stage_header()
+    for name, result in zip(rules.CHECK_NAMES, case["results"]):
+        stage_row(st.empty(), name, result)
+    timeline(case)
 
-with dash_tab:
-    runs = load()
-    counts = Counter(r["status"] for r in runs)
-    for col, (label, value, colour) in zip(st.columns(4), [
-            ("Total runs", len(runs), "#6366f1"), ("Approved", counts["Approved"], "#22c55e"),
-            ("Pending", counts["Pending"], "#f59e0b"), ("Rejected", counts["Rejected"], "#ef4444")]):
-        col.markdown(f'<div class="kpi" style="border-top-color:{colour}"><span>{label}</span>'
-                     f'<strong>{value}</strong></div>', unsafe_allow_html=True)
-    st.write("")
-    if not runs:
-        st.info("No submissions yet. Run one from the New submission tab.")
+
+def resubmit_view(case):
+    st.button("Back to case", on_click=go, args=("case", case["id"]))
+    st.subheader(f"Resubmit {case['id']}")
+    if case["demo"] == samples.CASE3:
+        st.markdown("Demo: the correct GSTIN for this PAN is below.")
+        st.code(samples.gstin(samples.FIXIT_PAN), language=None)
+    values = {**samples.vendor(), **case["vendor"]}
+    v = vendor_form(values, f"re{case['id']}-{len(case['attempts'])}", "Run all checks again")
+    if v:
+        try:
+            store.resubmit(case["id"], v)
+        except ValueError as error:
+            st.error(str(error))
+            return
+        st.session_state.animate = case["id"]
+        st.session_state.notice = ""
+        go("run", case["id"])
+        st.rerun()
+
+
+# ---------- page ----------
+
+problem = store.init()
+if problem:
+    st.warning(problem)
+view = st.query_params.get("view", "new")
+title, first, second = st.columns([6, 2, 1], vertical_alignment="bottom")
+title.markdown("#### Vendor onboarding")
+first.button("New submission", on_click=go, args=("new",), type="tertiary")
+second.button("Cases", on_click=go, args=("cases",), type="tertiary")
+st.divider()
+
+if view == "cases":
+    cases_view()
+elif view in ("run", "case", "resubmit"):
+    case = store.get(st.query_params.get("id"))
+    if not case:
+        st.markdown("That case no longer exists. It may have been cleared by a reset or a demo rerun.")
+        st.button("Go to cases", on_click=go, args=("cases",))
+    elif view == "run":
+        run_view(case)
+    elif view == "resubmit" and case["status"] == "Pending":
+        resubmit_view(case)
     else:
-        newest = runs[::-1]
-        issues = Counter(x["check"] for r in runs for x in r["results"] if x["status"] in ("fail", "reject"))
-        if issues:
-            st.markdown("##### Where vendors get stuck")
-            for name, n in issues.most_common():
-                st.progress(n / len(runs), f"{name}: {n} of {len(runs)} runs")
-        st.markdown("##### History")
-        wanted = st.radio("Show", ["All", "Approved", "Pending", "Rejected"], horizontal=True)
-        shown = [r for r in newest if wanted in ("All", r["status"])]
-        if not shown:
-            st.info(f"No {wanted.lower()} runs yet.")
-        else:
-            st.dataframe(pd.DataFrame([{
-                "Time (IST)": r["time"], "Vendor": r["vendor"]["business"], "Service": r["vendor"]["service"],
-                "Status": f"{DOT[r['status']]} {r['status']}", "Bank account": mask(r["vendor"]["account"]),
-                "Issues": ", ".join(x["check"] for x in r["results"] if x["status"] in ("fail", "reject")) or "None",
-            } for r in shown]), hide_index=True, width="stretch")
-            i = st.selectbox("Open a past run", range(len(shown)), format_func=lambda i:
-                             f"{shown[i]['time']} | {shown[i]['vendor']['business']} | {shown[i]['status']}")
-            verdict(shown[i]["status"])
-            for x in shown[i]["results"]:
-                show(st, x["check"], x["status"], x["detail"], ICON[x["status"]])
-            st.code(shown[i]["message"], language=None, wrap_lines=True)
-        if st.button("Reset demo data"):
-            DB.unlink(missing_ok=True)
-            st.rerun()
+        case_view(case)
+else:
+    new_view()
