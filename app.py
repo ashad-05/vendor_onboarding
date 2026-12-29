@@ -7,6 +7,7 @@ from urllib.parse import quote
 import pandas as pd
 import streamlit as st
 
+import documents
 import intake
 import rules
 import samples
@@ -28,6 +29,8 @@ CSS = """<style>
 hr{margin:.2rem 0 !important}
 .stage{display:grid;grid-template-columns:2fr 4fr 5fr;gap:1rem;padding:.4rem .8rem;background:#fff;
   border-bottom:1px solid #e3e6ea;font-size:.875rem;line-height:1.35}
+.st-key-panel-Totalruns{border-top:4px solid #2457c5}.st-key-panel-Approved{border-top:4px solid #1f8a4c}
+.st-key-panel-Pending{border-top:4px solid #d97706}.st-key-panel-Rejected{border-top:4px solid #c02626}
 .stage b{display:block}.head{font-weight:600;color:#5f6670;background:#eceef2}
 .pass{color:#1a6b3c}.fail{color:#8a4b00}.reject{color:#b42318}.skip{color:#5f6670}
 @media(max-width:640px){.stage{grid-template-columns:1fr;gap:.15rem}.head{display:none}}
@@ -70,7 +73,7 @@ def summary(case):
                      else "Send the draft message if you want the vendor to know.")
         return f"{verb} by a reviewer: {review['reason']}", following
     if status == "Approved":
-        return ("Required details, formats, tax IDs, account name and existing records all matched. "
+        return ("Required details, formats, tax IDs, account name, documents and existing records all matched. "
                 "Nothing was confirmed with the tax department or a bank.",
                 "No review needed.")
     worst = "reject" if status == "Rejected" else "fail"
@@ -127,101 +130,143 @@ def blank_intake():
     st.session_state.pop("read", None)
 
 
+def clear_intake():
+    st.session_state.docs = {}
+    st.session_state.version += 1
+
+
 def load_sample():
     name = st.session_state.sample
     st.session_state.sample_name = name
-    st.session_state.paste = "" if name == samples.BLANK else intake.as_text(samples.DEMOS[name])
-    blank_intake()
+    st.session_state.form = dict(samples.DEMOS[name])
+    clear_intake()
+    if name != samples.BLANK:
+        st.session_state.docs = documents.samples_for(st.session_state.form, name)
 
 
-def read_details():
-    vendor, read, notes = intake.parse(st.session_state.paste)
-    st.session_state.form = vendor
-    st.session_state.read = (read, notes)
+def fill_from_message():
+    read = intake.parse(st.session_state.get("paste", ""))[0]
+    for field, value in read.items():
+        if value:
+            st.session_state.form[field] = value
     st.session_state.version += 1
 
 
-def type_by_hand():
-    st.session_state.form = samples.vendor()
-    st.session_state.pop("read", None)
+def take_upload(docs_key, kind, widget):
+    upload = st.session_state[widget]
+    if not upload:
+        return
+    try:
+        st.session_state[docs_key][kind] = documents.read(upload.name, upload.getvalue())
+        st.session_state.upload_error = ""
+    except ValueError as error:
+        st.session_state.upload_error = f"{documents.TITLES[kind]}: {error}"
+
+
+def remove_document(docs_key, kind):
+    st.session_state[docs_key].pop(kind, None)
     st.session_state.version += 1
 
 
-def vendor_form(values, prefix, button):
-    """Draws the form and returns the vendor when submitted, otherwise None."""
-    key = lambda name: f"{prefix}-{name}"
+def choose_type(values, prefix):
     a, b = st.columns(2)
-    v = {"type": a.selectbox("Business type", rules.TYPES, rules.TYPES.index(values["type"]), key=key("type")),
-         "service": b.selectbox("Service", rules.SERVICES, rules.SERVICES.index(values["service"]),
-                                key=key("service"))}
+    values["type"] = a.selectbox("Business type", rules.TYPES, rules.TYPES.index(values["type"]),
+                                 key=f"{prefix}-type")
+    values["service"] = b.selectbox("Service", rules.SERVICES, rules.SERVICES.index(values["service"]),
+                                    key=f"{prefix}-service")
+
+
+def document_slots(values, docs_key, prefix):
+    """One upload slot for each document this kind of vendor needs."""
+    docs = st.session_state[docs_key]
+    kinds = ["pan"] + (["aadhaar"] if values["type"] == rules.INDIVIDUAL else []) + ["gst", "bank"]
+    kinds += ["fssai"] if values["service"] == rules.FOOD else []
+    columns = st.columns(2)
+    for i, kind in enumerate(kinds):
+        with columns[i % 2].container(border=True, key=f"panel-{prefix}-{kind}"):
+            st.markdown(f"**{documents.TITLES[kind]}**" + (" (only if GST registered)" if kind == "gst" else ""))
+            doc = docs.get(kind)
+            if doc:
+                found = ", ".join(f"{rules.FIELD_NAMES.get(k, 'last 4 digits')}: {v}" for k, v in doc["fields"].items())
+                st.markdown(f":green[Attached] {esc(doc['name'])}")
+                st.caption(f"Read: {esc(found)}" if found else "No text could be read. A person must look at it.")
+                st.button("Remove", key=f"{prefix}-rm-{kind}", on_click=remove_document, args=(docs_key, kind),
+                          type="tertiary")
+            else:
+                widget = f"{prefix}-up-{kind}"
+                st.file_uploader(documents.TITLES[kind], type=["pdf", "jpg", "jpeg", "png"], key=widget,
+                                 label_visibility="collapsed", on_change=take_upload, args=(docs_key, kind, widget))
+    if st.session_state.get("upload_error"):
+        st.error(st.session_state.upload_error)
+
+
+def details_form(values, prefix, button, docs):
+    """The typed details. Returns (vendor, whether to run) once either button is pressed."""
+    key = lambda name: f"{prefix}-{name}"
+    v = {"type": values["type"], "service": values["service"]}
     with st.form(key("form"), enter_to_submit=False):
         def field(column, name, label=None, hint=""):
             v[name] = column.text_input(label or LABELS[name], values[name], key=key(name), placeholder=hint)
 
-        a, b = st.columns(2)
+        a, b, c = st.columns(3)
         field(a, "business")
         field(b, "email", hint="name@example.com")
-        a, b = st.columns(2)
+        if v["type"] == rules.INDIVIDUAL:
+            field(c, "owner", "Owner's name as on PAN")
+        a, b, c = st.columns(3)
         field(a, "pan", hint="ABCDE1234F")
         field(b, "gstin", "GSTIN (empty if not registered)")
-        a, b = st.columns(2)
+        if v["service"] == rules.FOOD:
+            field(c, "fssai", hint="14 digits")
+        a, b, c = st.columns(3)
         field(a, "holder")
-        if v["type"] == rules.INDIVIDUAL:
-            field(b, "owner", "Owner's name as on PAN")
-        elif v["service"] == rules.FOOD:
-            field(b, "fssai", hint="14 digits")
-        a, b = st.columns(2)
-        field(a, "account", hint="9 to 18 digits")
-        field(b, "ifsc", hint="ABCD0123456")
-        if v["service"] == rules.FOOD and v["type"] == rules.INDIVIDUAL:
-            field(st, "fssai", hint="14 digits")
-        sent = st.form_submit_button(button, type="primary")
+        field(b, "account", hint="9 to 18 digits")
+        field(c, "ifsc", hint="ABCD0123456")
+        a, b = st.columns([1, 2])
+        run = a.form_submit_button(button, type="primary", width="stretch")
+        fill = b.form_submit_button("Fill empty fields from documents")
     v.setdefault("owner", "")
     v.setdefault("fssai", "")
-    return v if sent else None
+    if fill:
+        for doc in docs.values():
+            for name, value in doc["fields"].items():
+                name = "owner" if name == "name" and v["type"] == rules.INDIVIDUAL else name
+                if name in v and not v[name].strip():
+                    v[name] = value
+    return (v, run) if run or fill else (None, False)
 
 
 def new_view():
     state = st.session_state
     state.setdefault("version", 0)
     state.setdefault("sample_name", samples.BLANK)
-    state.setdefault("form", None)
-    # Widget values are dropped when a page is left, so keep a copy of the pasted text.
-    state.setdefault("paste", state.get("paste_copy", ""))
+    state.setdefault("form", samples.vendor())
+    state.setdefault("docs", {})
     st.subheader("New vendor")
-    st.caption("Paste the vendor's details, check what was read, then run the checks.")
-    left, right = st.columns([2, 3], gap="large")
-    with left, st.container(border=True, key="panel-paste"):
-        names = list(samples.DEMOS)
-        st.selectbox("Load an example", names, names.index(state.sample_name), key="sample", on_change=load_sample)
-        st.text_area("Vendor details", key="paste", height=320,
-                     placeholder="Paste the vendor's email or message here. For example:\n\n"
-                                 "Business name: ...\nPAN: ...\nAccount number: ...\nIFSC: ...")
-        st.button("Read details", type="primary", on_click=read_details, width="stretch")
-        st.button("Or type the details by hand", on_click=type_by_hand, type="tertiary")
-        st.caption("Fixed rules read labelled lines, and recognise PAN, GSTIN, IFSC and email. No AI is used.")
-    state.paste_copy = state.paste
-    v = None
-    with right, st.container(border=True, key="panel-form"):
-        if state.form is None:
-            st.markdown("**Vendor record**")
-            st.markdown("The fields appear here after the details are read.")
-        else:
-            read, notes = state.get("read", ([], []))
-            if "read" in state:
-                if read:
-                    st.success(f"Read {len(read)} fields. Check them before running.")
-                else:
-                    st.warning("No details could be read. Use one 'Label: value' per line, or fill the fields in.")
-                for note in notes:
-                    st.caption(note)
-            v = vendor_form(state.form, f"new{state.version}", "Run checks")
+    names = list(samples.DEMOS)
+    st.selectbox("Load an example (fills in documents and details)", names, names.index(state.sample_name),
+                 key="sample", on_change=load_sample)
+    prefix = f"new{state.version}"
+    choose_type(state.form, prefix)
+    st.markdown("#### 1. Upload documents")
+    st.caption("PDFs with selectable text are read automatically. Photos and scans are kept for a person to check.")
+    document_slots(state.form, "docs", prefix)
+    st.markdown("#### 2. Vendor details")
+    with st.expander("Got the details in an email? Paste it here to fill the fields"):
+        st.text_area("Vendor's message", key="paste", height=150)
+        st.button("Read details", on_click=fill_from_message)
+    v, run = details_form(state.form, prefix, "Run checks", state.docs)
     if not v:
         return
     state.form = v
+    if not run:
+        state.version += 1
+        st.rerun()
     pick = state.sample_name
-    untouched = pick != samples.BLANK and rules.clean(v) == rules.clean(samples.DEMOS[pick])
-    cid, cleared = store.submit(v, demo=pick if untouched else None)
+    untouched = (pick != samples.BLANK and rules.clean(v) == rules.clean(samples.DEMOS[pick])
+                 and documents.summary(state.docs) == documents.summary(
+                     documents.samples_for(samples.DEMOS[pick], pick)))
+    cid, cleared = store.submit(v, demo=pick if untouched else None, docs=dict(state.docs))
     state.animate = cid
     state.notice = "The earlier run of this demo case was cleared first." if cleared else ""
     go("run", cid)
@@ -289,8 +334,8 @@ def cases_view():
     cases = store.cases()
     count = {s: sum(c["status"] == s for c in cases) for s in COLOUR}
     st.subheader("Dashboard")
-    for column, (label, value) in zip(st.columns(4), [("Total cases", len(cases)), *count.items()]):
-        column.container(border=True, key=f"panel-{label}").metric(label, value)
+    for column, (label, value) in zip(st.columns(4), [("Total runs", len(cases)), *count.items()]):
+        column.container(border=True, key=f"panel-{label.replace(' ', '')}").metric(label, value)
 
     waiting = [c for c in cases if c["status"] == "Pending"]  # already oldest first
     left, right = st.columns([3, 2], gap="large")
@@ -365,13 +410,29 @@ def review_form(case):
     st.button("Resubmit with corrections", on_click=go, args=("resubmit", case["id"]))
 
 
+def comparison(case):
+    st.subheader("Typed details against documents")
+    rows = rules.document_rows(case["vendor"], case["documents"])
+    if not rows:
+        st.markdown("No values could be compared.")
+        return
+    show = lambda field, x: mask(x) if field == "account" else x
+    table = pd.DataFrame([{"Document": documents.TITLES[k], "Field": rules.FIELD_NAMES[f].capitalize(),
+                           "Typed": show(f, typed), "In the document": show(f, found),
+                           "Result": "Matches" if same else "Does not match"} for k, f, typed, found, same in rows])
+    st.dataframe(table.style.map(lambda x: "color:#b42318;font-weight:600" if x == "Does not match"
+                                 else "color:#1a6b3c", subset=["Result"]), hide_index=True, width="stretch")
+
+
 def document_block(case):
-    st.subheader("Proof document")
-    st.caption("One PDF, JPG or PNG up to 2 MB, for a reviewer to open. The app does not read it.")
-    saved = store.document(case["id"])
-    if saved:
-        st.download_button(f"Download {saved[0]}", saved[1], file_name=saved[0])
-    upload = st.file_uploader("Attach or replace", type=["pdf", "jpg", "jpeg", "png"],
+    st.subheader("Files on this case")
+    for kind, name in sorted(case["files"].items()):
+        saved = store.document(case["id"], kind)
+        st.download_button(f"{documents.TITLES.get(kind, 'Supporting file')}: {name}", saved[1], file_name=name,
+                           key=f"dl-{case['id']}-{kind}")
+    if "aadhaar" in case["documents"]:
+        st.caption("The Aadhaar file is not kept. Only the name and last four digits were read.")
+    upload = st.file_uploader("Add a supporting file (not read)", type=["pdf", "jpg", "jpeg", "png"],
                               key=f"doc-{case['id']}")
     if upload and st.button("Save document"):
         try:
@@ -422,6 +483,7 @@ def case_view(case):
         for name, label in LABELS.items():
             if case["vendor"].get(name):
                 st.markdown(f"{label}: **{esc(case['vendor'][name])}**")
+    comparison(case)
     st.subheader("Checks")
     stage_header()
     for name, result in zip(rules.CHECK_NAMES, case["results"]):
@@ -429,24 +491,44 @@ def case_view(case):
     timeline(case)
 
 
+def use_corrected_certificate(docs_key, gstin):
+    case = store.get(st.query_params.get("id"))
+    st.session_state[docs_key]["gst"] = documents.sample("gst", {**case["vendor"], "gstin": gstin})
+
+
 def resubmit_view(case):
     st.button("Back to case", on_click=go, args=("case", case["id"]))
     st.subheader(f"Resubmit {case['id']}")
+    state = st.session_state
+    state.setdefault("version", 0)
+    docs_key = f"redocs-{case['id']}-{len(case['attempts'])}"
+    state.setdefault(docs_key, dict(case["documents"]))
+    values_key = f"reform-{case['id']}-{len(case['attempts'])}"
+    state.setdefault(values_key, {**samples.vendor(), **case["vendor"]})
     if case["demo"] == samples.CASE3:
-        st.markdown("Demo: the correct GSTIN for this PAN is below.")
-        st.code(samples.gstin(samples.FIXIT_PAN), language=None)
-    values = {**samples.vendor(), **case["vendor"]}
-    v = vendor_form(values, f"re{case['id']}-{len(case['attempts'])}", "Run all checks again")
-    if v:
-        try:
-            store.resubmit(case["id"], v)
-        except ValueError as error:
-            st.error(str(error))
-            return
-        st.session_state.animate = case["id"]
-        st.session_state.notice = ""
-        go("run", case["id"])
+        good = samples.gstin(samples.FIXIT_PAN)
+        st.markdown("Demo: the correct GSTIN for this PAN is below. Type it in, and use the matching certificate.")
+        st.code(good, language=None)
+        st.button("Use corrected sample certificate", on_click=use_corrected_certificate, args=(docs_key, good))
+    prefix = f"re{case['id']}-{len(case['attempts'])}-{state.version}"
+    choose_type(state[values_key], prefix)
+    document_slots(state[values_key], docs_key, prefix)
+    v, run = details_form(state[values_key], prefix, "Run all checks again", state[docs_key])
+    if not v:
+        return
+    state[values_key] = v
+    if not run:
+        state.version += 1
         st.rerun()
+    try:
+        store.resubmit(case["id"], v, docs=dict(state[docs_key]))
+    except ValueError as error:
+        st.error(str(error))
+        return
+    state.animate = case["id"]
+    state.notice = ""
+    go("run", case["id"])
+    st.rerun()
 
 
 # ---------- page ----------

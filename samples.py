@@ -25,6 +25,8 @@ SEEDS = [(SPARKLE, "2026-12-01 10:15"), (KAVERI, "2026-12-03 16:40"), (NANDINI, 
 
 FIXIT_PAN = "AAFCF9012J"
 CASE3 = "3. Held: PAN and GSTIN from different businesses"
+CASE6 = "6. Held: typed account differs from the cheque"
+CASE7 = "7. Held: wrong document attached"
 BLANK = "Start blank"
 DEMOS = {
     BLANK: vendor(),
@@ -49,4 +51,12 @@ DEMOS = {
         pan="AAKFQ7788L", holder="QuickClean Laundry", account=SPARKLE["account"], ifsc=SPARKLE["ifsc"]),
     "5. Held: approved vendor sends new bank details": {
         **KAVERI, "email": "accounts@kaveri-payments.example", "account": "998877665544", "ifsc": "YESB0000321"},
+    CASE6: vendor(
+        business="Madhuram Sweets Private Limited", email="accounts@madhuram.example", pan="AABCM6655K",
+        gstin=gstin("AABCM6655K"), holder="Madhuram Sweets Pvt Ltd", account="667788990011",
+        ifsc="ICIC0001122", fssai="31234567890123"),
+    CASE7: vendor(
+        business="BrightSpark Electricals", type="Firm (partnership)", service="Maintenance",
+        email="hello@brightspark.example", pan="AAGFB4455R", holder="BrightSpark Electricals",
+        account="556677889900", ifsc="SBIN0009988"),
 }

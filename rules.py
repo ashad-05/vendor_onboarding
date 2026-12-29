@@ -7,7 +7,7 @@ TYPES = ["Company", "Firm (partnership)", "Individual"]
 SERVICES = ["Food supplier", "Laundry", "Maintenance"]
 FOOD = "Food supplier"
 INDIVIDUAL = "Individual"
-CHECK_NAMES = ["Required details", "Formats", "Tax IDs", "Bank account name", "Existing records"]
+CHECK_NAMES = ["Required details", "Formats", "Tax IDs", "Bank account name", "Documents", "Existing records"]
 ID_FIELDS = ("pan", "gstin", "ifsc", "account", "fssai")
 CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 STATE_CODES = {f"{n:02d}" for n in range(1, 39)} | {"97", "99"}
@@ -202,6 +202,83 @@ def check_tax_ids(v):
                   " ".join(problems or notes), " ".join(asks))
 
 
+# ---------- documents ----------
+
+DOCUMENT_NAMES = {"pan": "PAN document", "aadhaar": "Aadhaar of the owner", "gst": "GST certificate",
+                  "bank": "cancelled cheque or bank letter", "fssai": "FSSAI licence"}
+FIELD_NAMES = {"pan": "PAN", "name": "name", "gstin": "GSTIN", "business": "business name", "ifsc": "IFSC",
+               "holder": "account holder", "account": "account number", "fssai": "FSSAI number"}
+EXPECTED_FIELDS = {"pan": ["pan", "name"], "aadhaar": ["name"], "gst": ["gstin", "business"],
+                   "bank": ["holder", "account", "ifsc"], "fssai": ["fssai", "business"]}
+
+
+def required_documents(v):
+    kinds = ["pan"] + (["aadhaar"] if v["type"] == INDIVIDUAL else []) + (["gst"] if v["gstin"] else [])
+    return kinds + ["bank"] + (["fssai"] if v["service"] == FOOD else [])
+
+
+def compare_value(field, typed, found):
+    if field in ("name", "business", "holder"):
+        return compare_names(typed, found) == "same"
+    found = re.sub(r"[\s\-]", "", found).upper()
+    if field == "account":
+        return account_key(typed) == account_key(found)
+    return typed == found
+
+
+def document_rows(v, docs):
+    """One row per value compared: (document, field, typed, in the document, matches)."""
+    rows = []
+    person = v["owner"] if v["type"] == INDIVIDUAL else v["business"]
+    for kind in required_documents(v):
+        doc = docs.get(kind)
+        for field in EXPECTED_FIELDS[kind]:
+            found = (doc or {}).get("fields", {}).get(field)
+            if not found:
+                continue
+            typed = person if field == "name" else v.get(field, "")
+            rows.append((kind, field, typed, found, compare_value(field, typed, found)))
+    return rows
+
+
+def check_documents(v, docs):
+    name = CHECK_NAMES[4]
+    if docs is None:
+        return result(name, "skip", "Typed details against documents", "No documents supplied.", blocking=[])
+    kinds = required_documents(v)
+    problems, asks, blocking = [], [], []
+    for kind in kinds:
+        label, doc = DOCUMENT_NAMES[kind], docs.get(kind)
+        if not doc:
+            problems.append(f"No {label}.")
+            asks.append(f"Please attach your {label}.")
+            blocking.append(f"No {label}.")
+        elif doc["looks_like"] and doc["looks_like"] != kind:
+            text = f"Wrong document: the {label} slot holds a {DOCUMENT_NAMES[doc['looks_like']]}."
+            problems.append(text)
+            asks.append(f"The file sent as your {label} is a different document. Please send the right one.")
+            blocking.append(text)
+        else:
+            unread = [FIELD_NAMES[f] for f in EXPECTED_FIELDS[kind] if f not in doc["fields"]]
+            if unread:
+                problems.append(f"Could not read {', '.join(unread)} in the {label}. A person must look.")
+                asks.append(f"Please send a clear PDF of your {label}.")
+    for kind, field, typed, found, same in document_rows(v, docs):
+        if not same:
+            shown = (lambda s: "ending " + s[-4:]) if field == "account" else (lambda s: f"'{s}'")
+            text = (f"{FIELD_NAMES[field].capitalize()} typed {shown(typed)}, but the "
+                    f"{DOCUMENT_NAMES[kind]} shows {shown(found)}.")
+            problems.append(text)
+            asks.append(f"The {FIELD_NAMES[field]} you gave does not match your {DOCUMENT_NAMES[kind]}. "
+                        "Please check both.")
+            if field not in ("name", "business", "holder"):
+                blocking.append(text)
+    compared = "Typed details with the " + ", ".join(DOCUMENT_NAMES[k] for k in kinds)
+    if problems:
+        return result(name, "fail", compared, " ".join(problems), " ".join(dict.fromkeys(asks)), blocking=blocking)
+    return result(name, "pass", compared, f"All {len(document_rows(v, docs))} values match.", blocking=[])
+
+
 # ---------- existing cases ----------
 
 def account_key(account):
@@ -250,10 +327,10 @@ def check_records(v, cases, own_id=None):
 
     compared = "PAN and account number with every other case"
     if not matches:
-        return result(CHECK_NAMES[4], "pass", compared, "No match.", matches=[])
+        return result(CHECK_NAMES[5], "pass", compared, "No match.", matches=[])
     status = "reject" if any(m["outcome"] == "reject" for m in matches) else "fail"
     found = " ".join(f"{m['text']} ({m['case']}, {m['business']})." for m in matches)
-    return result(CHECK_NAMES[4], status, compared, found, matches=matches)
+    return result(CHECK_NAMES[5], status, compared, found, matches=matches)
 
 
 # ---------- decision and message ----------
@@ -309,14 +386,16 @@ def as_text(message):
     return f"To: {message['to']}\nSubject: {message['subject']}\n\n{message['body']}"
 
 
-def run_check(index, v, cases, own_id=None):
+def run_check(index, v, cases, own_id=None, docs=None):
     if index == 4:
+        return check_documents(v, docs)
+    if index == 5:
         return check_records(v, cases, own_id)
     return (check_required, check_formats, check_tax_ids, check_bank_name)[index](v)
 
 
-def assess(raw, cases, own_id=None):
+def assess(raw, cases, own_id=None, docs=None):
     v = clean(raw)
-    results = [run_check(i, v, cases, own_id) for i in range(len(CHECK_NAMES))]
+    results = [run_check(i, v, cases, own_id, docs) for i in range(len(CHECK_NAMES))]
     status = decide(results)
     return status, results, as_text(draft(v, status, results))

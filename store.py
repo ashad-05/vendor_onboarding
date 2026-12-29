@@ -6,23 +6,22 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import documents
 import rules
 import samples
 
 IST = timezone(timedelta(hours=5, minutes=30))
-MAX_BYTES = 2 * 1024 * 1024
-MAGIC = {".pdf": b"%PDF-", ".png": b"\x89PNG", ".jpg": b"\xff\xd8\xff", ".jpeg": b"\xff\xd8\xff"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cases (id INTEGER PRIMARY KEY AUTOINCREMENT, created TEXT, status TEXT,
     vendor TEXT, seeded INTEGER, demo TEXT, superseded_by INTEGER);
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id INTEGER, time TEXT,
     kind TEXT, data TEXT);
-CREATE TABLE IF NOT EXISTS documents (case_id INTEGER PRIMARY KEY, name TEXT, data BLOB);
+CREATE TABLE IF NOT EXISTS files (case_id INTEGER, kind TEXT, name TEXT, data BLOB, PRIMARY KEY (case_id, kind));
 """
 
 
 def path():
-    return Path(os.environ.get("VENDOR_DB") or Path(__file__).with_name("vendors.db"))
+    return Path(os.environ.get("VENDOR_DB") or Path(__file__).with_name("vendor_cases.db"))
 
 
 def now():
@@ -77,12 +76,14 @@ def _create():
 
 def _seed(db):
     for vendor, when in samples.SEEDS:
-        _insert(db, rules.clean(vendor), _cases(db), when + ":00", seeded=True)
+        vendor = rules.clean(vendor)
+        docs = documents.samples_for(vendor) if vendor["business"] != samples.NANDINI["business"] else {}
+        _insert(db, vendor, _cases(db), when + ":00", seeded=True, docs=docs)
 
 
 def reset():
     with connect() as db:
-        for table in ("cases", "events", "documents"):
+        for table in ("cases", "events", "files"):
             db.execute(f"DELETE FROM {table}")
         _seed(db)
 
@@ -96,7 +97,9 @@ def _cases(db):
     events = {}
     for e in db.execute("SELECT * FROM events ORDER BY id"):
         events.setdefault(e["case_id"], []).append({"time": e["time"], "kind": e["kind"], **json.loads(e["data"])})
-    docs = {d["case_id"]: d["name"] for d in db.execute("SELECT case_id, name FROM documents")}
+    files = {}
+    for f in db.execute("SELECT case_id, kind, name FROM files"):
+        files.setdefault(f["case_id"], {})[f["kind"]] = f["name"]
     out = []
     for c in db.execute("SELECT * FROM cases ORDER BY id"):
         timeline = events.get(c["id"], [])
@@ -106,7 +109,7 @@ def _cases(db):
                     "superseded": c["superseded_by"] is not None, "timeline": timeline,
                     "attempts": [a["vendor"] for a in attempts], "results": attempts[-1]["results"],
                     "message": [e["message"] for e in timeline if "message" in e][-1],
-                    "document": docs.get(c["id"])})
+                    "files": files.get(c["id"], {}), "documents": attempts[-1].get("documents", {})})
     return out
 
 
@@ -126,36 +129,43 @@ def _scope(all_cases, demo):
     return [{**c, "superseded": False} for c in all_cases if c["seeded"]]
 
 
-def _attempt(db, num, vendor, others, when=None):
-    status, results, _ = rules.assess(vendor, others, own_id=case_id(num))
+def _attempt(db, num, vendor, others, when=None, docs=None):
+    """docs maps a kind to what documents.read returned, or to its saved summary."""
+    docs = docs or {}
+    status, results, _ = rules.assess(vendor, others, own_id=case_id(num), docs=docs)
     _event(db, num, "attempt", {"vendor": vendor, "results": results, "status": status,
+                                "documents": documents.summary(docs),
                                 "message": rules.draft(vendor, status, results)}, when)
     db.execute("UPDATE cases SET status=?, vendor=? WHERE id=?", (status, json.dumps(vendor), num))
+    for kind, doc in docs.items():
+        # Aadhaar files are never kept: only the name and last four digits stay in the summary.
+        if doc.get("data") and kind != "aadhaar":
+            db.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?)", (num, kind, doc["name"], doc["data"]))
 
 
-def _insert(db, vendor, others, when=None, seeded=False, demo=None):
+def _insert(db, vendor, others, when=None, seeded=False, demo=None, docs=None):
     when = when or now()
     num = db.execute("INSERT INTO cases (created, status, vendor, seeded, demo) VALUES (?,?,?,?,?)",
                      (when, "Pending", json.dumps(vendor), seeded, demo)).lastrowid
-    _attempt(db, num, vendor, others, when)
+    _attempt(db, num, vendor, others, when, docs)
     return num
 
 
 def _delete(db, num):
     db.execute("DELETE FROM cases WHERE id=?", (num,))
     db.execute("DELETE FROM events WHERE case_id=?", (num,))
-    db.execute("DELETE FROM documents WHERE case_id=?", (num,))
+    db.execute("DELETE FROM files WHERE case_id=?", (num,))
     db.execute("UPDATE cases SET superseded_by=NULL WHERE superseded_by=?", (num,))
 
 
-def submit(raw, demo=None):
+def submit(raw, demo=None, docs=None):
     """Returns (case id, whether an earlier run of this demo case was cleared)."""
     vendor = rules.clean(raw)
     with connect() as db:
         earlier = db.execute("SELECT id FROM cases WHERE demo=?", (demo,)).fetchall() if demo else []
         for row in earlier:
             _delete(db, row["id"])
-        num = _insert(db, vendor, _scope(_cases(db), demo), demo=demo)
+        num = _insert(db, vendor, _scope(_cases(db), demo), demo=demo, docs=docs)
     return case_id(num), bool(earlier)
 
 
@@ -166,15 +176,18 @@ def _pending(db, cid):
     return case
 
 
-def resubmit(cid, raw):
+def resubmit(cid, raw, docs=None):
+    """docs=None keeps the documents already on the case."""
     vendor = rules.clean(raw)
     with connect() as db:
         case = _pending(db, cid)
-        _attempt(db, number(cid), vendor, _scope(_cases(db), case["demo"]))
+        _attempt(db, number(cid), vendor, _scope(_cases(db), case["demo"]),
+                 docs=case["documents"] if docs is None else docs)
 
 
 def approval_blockers(case, all_cases):
     blockers = [r["found"] for r in case["results"][:2] if r["status"] == "fail"]
+    blockers += case["results"][4].get("blocking", [])
     # Checked again now, because another case may have been approved since this one was submitted.
     records = rules.check_records(case["vendor"], _scope(all_cases, case["demo"]), case["id"])
     if records["status"] == "reject":
@@ -211,20 +224,17 @@ def review(cid, action, reason):
 
 
 def attach(cid, name, data):
+    """A supporting file a reviewer keeps with the case. It is not read."""
     name = Path(name).name[-80:]
-    magic = MAGIC.get(Path(name).suffix.lower())
-    if not magic or not data.startswith(magic):
-        raise ValueError("Use a real PDF, JPG or PNG file.")
-    if len(data) > MAX_BYTES:
-        raise ValueError("The file is larger than 2 MB.")
+    documents.check_file(name, data)
     with connect() as db:
         if not db.execute("SELECT 1 FROM cases WHERE id=?", (number(cid),)).fetchone():
             raise ValueError("That case no longer exists.")
-        db.execute("INSERT OR REPLACE INTO documents VALUES (?,?,?)", (number(cid), name, data))
+        db.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?)", (number(cid), documents.OTHER, name, data))
         _event(db, number(cid), "document", {"name": name})
 
 
-def document(cid):
+def document(cid, kind=documents.OTHER):
     with connect() as db:
-        row = db.execute("SELECT name, data FROM documents WHERE case_id=?", (number(cid),)).fetchone()
+        row = db.execute("SELECT name, data FROM files WHERE case_id=? AND kind=?", (number(cid), kind)).fetchone()
     return (row["name"], row["data"]) if row else None
